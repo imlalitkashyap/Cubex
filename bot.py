@@ -27,6 +27,10 @@ CHUNK_SIZE = 25
 # ==========================================
 
 
+class TokenExpired(Exception):
+    pass
+
+
 class MatrixExtractor:
     def __init__(self, auth_token):
         self.auth_token = auth_token
@@ -35,8 +39,10 @@ class MatrixExtractor:
             "x-tb-client": "web,1.2",
             "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         }
+        self.consec_401 = 0  # lagataar kitne 401 aaye
 
     def fetch(self, url, params=None, method='GET', json_data=None):
+        last = ""
         for _ in range(3):
             try:
                 time.sleep(0.8)
@@ -44,14 +50,28 @@ class MatrixExtractor:
                     resp = requests.get(url, headers=self.headers, params=params, timeout=30)
                 else:
                     resp = requests.post(url, headers=self.headers, params=params, json=json_data, timeout=30)
-                if resp.status_code in [400, 401, 403, 404]:
-                    print(f"⚠️ Testbook HTTP {resp.status_code} for {url}")
+
+                if resp.status_code == 401:
+                    self.consec_401 += 1
+                    print(f"⚠️ Testbook HTTP 401 for {url} | reply: {resp.text[:200]}")
+                    if self.consec_401 >= 8:
+                        raise TokenExpired("Lagataar 8 baar 401 aaya")
                     return None
-                if resp.json().get('success'):
-                    return resp.json()
+                if resp.status_code in [400, 403, 404]:
+                    print(f"⚠️ Testbook HTTP {resp.status_code} for {url} | reply: {resp.text[:200]}")
+                    return None
+
+                body = resp.json()
+                if body.get('success'):
+                    self.consec_401 = 0
+                    return body
+                last = f"success=false: {str(body)[:200]}"
+            except TokenExpired:
+                raise
             except Exception as e:
-                print(f"⚠️ Fetch error: {e}")
+                last = f"error: {e}"
                 time.sleep(3)
+        print(f"⚠️ Fetch fail ({last}) for {url}")
         return None
 
     def get_slug(self, url):
@@ -222,44 +242,49 @@ def run():
         master["tests"] = []
         state["part"] += 1
 
-    for i, tid in enumerate(tids, 1):
-        q_en = ext.fetch(f"https://api-new.testbook.com/api/v2/tests/{tid}", params={"auth_code": AUTH_TOKEN, "language": "English"})
-        if not q_en:
-            print(f"⏭️ Skip {tid}: question paper nahi mila")
-            skipped += 1
-        else:
-            q_hn = ext.fetch(f"https://api-new.testbook.com/api/v2/tests/{tid}", params={"auth_code": AUTH_TOKEN, "language": "Hindi"})
-
-            ext.submit(tid)
-            time.sleep(0.8)
-
-            a_en = ext.fetch(f"https://api-new.testbook.com/api/v2/tests/{tid}/answers", params={"auth_code": AUTH_TOKEN, "language": "English"})
-            if not a_en:
-                print(f"⏭️ Skip {tid}: answers nahi mile")
+    token_dead = False
+    try:
+        for i, tid in enumerate(tids, 1):
+            q_en = ext.fetch(f"https://api-new.testbook.com/api/v2/tests/{tid}", params={"auth_code": AUTH_TOKEN, "language": "English"})
+            if not q_en:
+                print(f"⏭️ Skip {tid}: question paper nahi mila")
                 skipped += 1
             else:
-                a_hn = ext.fetch(f"https://api-new.testbook.com/api/v2/tests/{tid}/answers", params={"auth_code": AUTH_TOKEN, "language": "Hindi"})
-                try:
-                    quiz = ext.build_json(q_en, a_en, q_hn or q_en, a_hn or a_en)
-                except Exception as e:
-                    print(f"⏭️ Skip {tid}: build error {e}")
-                    quiz = None
+                q_hn = ext.fetch(f"https://api-new.testbook.com/api/v2/tests/{tid}", params={"auth_code": AUTH_TOKEN, "language": "Hindi"})
+
+                ext.submit(tid)
+                time.sleep(0.8)
+
+                a_en = ext.fetch(f"https://api-new.testbook.com/api/v2/tests/{tid}/answers", params={"auth_code": AUTH_TOKEN, "language": "English"})
+                if not a_en:
+                    print(f"⏭️ Skip {tid}: answers nahi mile")
                     skipped += 1
-                if quiz and quiz['total_questions'] > 0:
-                    master["tests"].append(quiz)
-                    extracted_total += 1
-                elif quiz:
-                    print(f"⏭️ Skip {tid}: 0 questions")
-                    skipped += 1
+                else:
+                    a_hn = ext.fetch(f"https://api-new.testbook.com/api/v2/tests/{tid}/answers", params={"auth_code": AUTH_TOKEN, "language": "Hindi"})
+                    try:
+                        quiz = ext.build_json(q_en, a_en, q_hn or q_en, a_hn or a_en)
+                    except Exception as e:
+                        print(f"⏭️ Skip {tid}: build error {e}")
+                        quiz = None
+                        skipped += 1
+                    if quiz and quiz['total_questions'] > 0:
+                        master["tests"].append(quiz)
+                        extracted_total += 1
+                    elif quiz:
+                        print(f"⏭️ Skip {tid}: 0 questions")
+                        skipped += 1
 
-        if i % 10 == 0:
-            print(f"🔄 {details['name']}: {i}/{total_tests} fetched... (ok={extracted_total}, skipped={skipped})")
+            if i % 10 == 0:
+                print(f"🔄 {details['name']}: {i}/{total_tests} fetched... (ok={extracted_total}, skipped={skipped})")
 
-        # Chunk poora hote hi turant upload
-        if len(master["tests"]) >= CHUNK_SIZE:
-            flush()
+            # Chunk poora hote hi turant upload
+            if len(master["tests"]) >= CHUNK_SIZE:
+                flush()
 
-        time.sleep(0.3)
+            time.sleep(0.3)
+    except TokenExpired as e:
+        token_dead = True
+        print(f"🛑 STOP: {e}. Token expire/invalid lag raha hai, baaki tests chhod rahe hain.")
 
     # Loop khatam hone ke baad bacha hua last chunk bhi upload karo
     flush()
@@ -267,6 +292,9 @@ def run():
     print(f"\n🎉 TOTAL COMPLETED: {extracted_total}/{total_tests} tests! (skipped={skipped}, parts saved={state['saved_parts']}, upload failures={state['failed_uploads']})")
 
     # Job tabhi green ho jab sach mein kuch save hua ho
+    if token_dead:
+        print("❌ Token beech mein fail hua, extraction adhura hai.")
+        sys.exit(1)
     if state["failed_uploads"] > 0 or state["saved_parts"] == 0:
         print("❌ Kuch bhi save nahi hua ya uploads fail hue. Upar ke logs dekho.")
         sys.exit(1)
